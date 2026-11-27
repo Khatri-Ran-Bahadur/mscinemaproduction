@@ -7,7 +7,7 @@ import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { storeBookingDetails } from "@/utils/booking-storage";
 import { prisma } from "@/lib/prisma";
-import { queryPaymentStatus, callReserveBooking } from "@/utils/molpay";
+import { queryPaymentStatus, callReserveBooking, findPaidPaymentLog } from "@/utils/molpay";
 
 // Fiuu Payment Gateway Configuration from environment variables
 const FIUU_CONFIG = {
@@ -125,8 +125,8 @@ export async function POST(request) {
       );
     }
 
-    // 2. Already PAID in DB — do not send to Fiuu again
-    if (existingOrder?.paymentStatus === "PAID") {
+    // 2. Already PAID or reserved in DB — do not send to Fiuu again
+    if (existingOrder?.paymentStatus === "PAID" || existingOrder?.reserve_ticket) {
       return NextResponse.json(
         {
           status: false,
@@ -135,6 +135,67 @@ export async function POST(request) {
             "This booking is already paid. Please check your email for the ticket.",
           referenceNo,
           orderId: existingOrder.orderId,
+        },
+        { status: 409 },
+      );
+    }
+
+    // 2b. Never allow a new payment attempt on a cancelled/released booking reference
+    if (existingOrder?.cancel_ticket || existingOrder?.status === "CANCELLED") {
+      console.warn(
+        `[Payment Create] Blocked payment attempt for cancelled booking reference ${referenceNo}`,
+      );
+      return NextResponse.json(
+        {
+          status: false,
+          booking_cancelled: true,
+          error_desc:
+            "Your seat reservation has been cancelled or expired. Please select your seats again.",
+          referenceNo,
+        },
+        { status: 409 },
+      );
+    }
+
+    // 2c. Block if cinema lock window (> 15 mins since first attempt) has expired
+    if (existingOrder?.createdAt) {
+      const lockAgeMs = Date.now() - new Date(existingOrder.createdAt).getTime();
+      if (lockAgeMs > 15 * 60 * 1000) {
+        console.warn(
+          `[Payment Create] Blocked payment attempt for expired booking reference ${referenceNo} (${(lockAgeMs / 60000).toFixed(1)} mins old)`,
+        );
+        return NextResponse.json(
+          {
+            status: false,
+            booking_cancelled: true,
+            error_desc:
+              "Your seat reservation time has expired. Please select your seats again.",
+            referenceNo,
+          },
+          { status: 409 },
+        );
+      }
+    }
+
+    // 2d. Check PaymentLog in case an earlier attempt for this reference was already paid
+    const paidLog = await findPaidPaymentLog(referenceNo);
+    if (paidLog) {
+      await prisma.order.update({
+        where: { referenceNo },
+        data: {
+          paymentStatus: "PAID",
+          transactionNo: paidLog.transactionNo || existingOrder?.transactionNo,
+          paymentMethod: paidLog.channel || existingOrder?.paymentMethod,
+        },
+      }).catch(() => {});
+      return NextResponse.json(
+        {
+          status: false,
+          already_paid: true,
+          error_desc:
+            "This booking is already paid. Please check your email for the ticket.",
+          referenceNo,
+          orderId: paidLog.orderId || existingOrder?.orderId,
         },
         { status: 409 },
       );
@@ -307,10 +368,7 @@ export async function POST(request) {
         orderId: orderId,
         paymentMethod: paymentMethodName,
         paymentStatus: "PENDING",
-        status:
-          existingOrder?.status === "CANCELLED"
-            ? "PENDING"
-            : existingOrder?.status || "PENDING",
+        status: existingOrder?.status || "PENDING",
         totalAmount: amount,
         customerName: billName,
         customerEmail: billingEmail,

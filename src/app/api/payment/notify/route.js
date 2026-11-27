@@ -195,9 +195,9 @@ export async function POST(request) {
             let reserveSuccess = !!order.reserve_ticket;
 
             // Reserve seats first — booking is only complete when cinema API confirms
-            await withLock(orderid, async () => {
+            await withLock(order.referenceNo || orderid, async () => {
                 const currentOrder = await prisma.order.findUnique({
-                    where: { orderId: orderid },
+                    where: { id: order.id },
                     select: { reserve_ticket: true }
                 });
                 

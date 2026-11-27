@@ -9,6 +9,7 @@ function PaymentFailedContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const [orderid, setOrderid] = React.useState('');
+  const [errorType, setErrorType] = React.useState('');
   const [errorMsg, setErrorMsg] = React.useState('Payment was cancelled or failed');
 
   // Extract minimal data from URL (secure)
@@ -16,8 +17,17 @@ function PaymentFailedContent() {
     if (typeof window !== 'undefined' && searchParams) {
       const orderIdFromUrl = searchParams.get('orderid') || searchParams.get('orderId') || '';
       const status = searchParams.get('status') || '';
-      
+      const errorParam = searchParams.get('error') || '';
+
       setOrderid(orderIdFromUrl);
+      setErrorType(errorParam);
+
+      if (errorParam === 'booking_failed') {
+        setErrorMsg(
+          'Your payment was received, but seat confirmation failed on the cinema system. Our support team has been alerted and will confirm your seats or process a full refund shortly.'
+        );
+        return;
+      }
       
       // Get error message from localStorage or use default
       try {
@@ -61,7 +71,9 @@ function PaymentFailedContent() {
     <div className="min-h-screen bg-[#1c1c1c] text-white flex items-center justify-center p-4">
       <div className="bg-[#1a1a1a] border border-[#2a2a2a] rounded-lg p-8 max-w-md w-full text-center">
         <XCircle className="w-16 h-16 text-red-500 mx-auto mb-6" />
-        <h1 className="text-2xl font-bold mb-3">Payment Failed</h1>
+        <h1 className="text-2xl font-bold mb-3">
+          {errorType === 'booking_failed' ? 'Seat Confirmation Pending' : 'Payment Failed'}
+        </h1>
         <p className="text-red-400 mb-4">{errorMsg}</p>
         
         {orderid && orderid !== 'unknown' && orderid !== 'undefined' && orderid !== null && (

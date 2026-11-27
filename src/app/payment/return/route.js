@@ -10,6 +10,9 @@ import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { prisma } from '@/lib/prisma';
 import { getBookingDetails, deleteBookingDetails } from '@/utils/booking-storage';
+import { withLock } from '@/utils/mutex';
+import { sendAdminBookingFailureAlert } from '@/utils/email';
+import { extractReferenceNo } from '@/utils/molpay';
 import fs from 'fs';
 import path from 'path';
 
@@ -546,29 +549,42 @@ async function handleReturn(request) {
     if (status === '00') {
       // Payment successful
       console.log(`[Payment Return] Payment successful - Order: ${orderid}, Transaction: ${tranID}`);
-      
-      const referenceNo = returnData.referenceNo || orderid.split('_')[0];
-      const order = await prisma.order.findUnique({ where: { referenceNo } });
-      
-      let reserveResult = { success: true };
-      
-      // Call ReserveBooking API immediately only if not already reserved
-      if (!order || !order.reserve_ticket) {
-        reserveResult = await callReserveBooking(orderid, returnData);
-        
-        if (reserveResult.success) {
-          logPayment(orderid, 'INFO', 'ReserveBooking completed successfully');
+
+      const referenceNo = extractReferenceNo(orderid, returnData);
+      let order = referenceNo ? await prisma.order.findUnique({ where: { referenceNo } }) : null;
+
+      let reserveResult = { success: !!order?.reserve_ticket };
+
+      await withLock(referenceNo || orderid, async () => {
+        const latestOrder = referenceNo
+          ? await prisma.order.findUnique({ where: { referenceNo } })
+          : null;
+        if (latestOrder) order = latestOrder;
+
+        if (!latestOrder || !latestOrder.reserve_ticket) {
+          reserveResult = await callReserveBooking(orderid, returnData);
+
+          if (reserveResult.success) {
+            logPayment(orderid, 'INFO', 'ReserveBooking completed successfully');
+          } else {
+            logPayment(orderid, 'WARN', 'ReserveBooking failed', {
+              error: reserveResult.error
+            });
+            if (latestOrder) {
+              sendAdminBookingFailureAlert(latestOrder, reserveResult.error).catch(err =>
+                console.error('[Payment Return] Failed to send admin alert email:', err)
+              );
+            }
+          }
         } else {
-          logPayment(orderid, 'WARN', 'ReserveBooking failed but continuing to success page', {
-            error: reserveResult.error
-          });
+          reserveResult = { success: true };
+          logPayment(orderid, 'INFO', 'ReserveBooking skipped - already reserved');
         }
-      } else {
-        logPayment(orderid, 'INFO', 'ReserveBooking skipped - already reserved');
-      }
-      
+      });
+
       // Update the one order row for this referenceNo (orderid is CHEZC5FH_xxx, referenceNo is CHEZC5FH)
-      try {
+      if (referenceNo) {
+        try {
           await prisma.order.update({
              where: { referenceNo },
              data: {
@@ -578,12 +594,14 @@ async function handleReturn(request) {
                  transactionNo: tranID,
                  paymentMethod: channel || undefined,
                  reserve_ticket: reserveResult.success,
+                 cancel_ticket: reserveResult.success ? false : undefined,
              }
           });
-          logPayment(orderid, 'INFO', 'Database updated: PAID/CONFIRMED', { referenceNo });
-      } catch (dbErr) {
+          logPayment(orderid, 'INFO', `Database updated: PAID/${reserveResult.success ? 'CONFIRMED' : 'PENDING'}`, { referenceNo });
+        } catch (dbErr) {
           console.error('[Payment Return] DB Update Error:', dbErr);
           logPayment(orderid, 'WARN', 'Database update failed', { error: dbErr.message });
+        }
       }
 
       // Extract card type from channel
@@ -599,13 +617,10 @@ async function handleReturn(request) {
           cardType = channel.toLowerCase();
         }
       }
-      
-      // Redirect to success page with all payment details
-      logPayment(orderid, 'INFO', 'Redirecting to success page');
-      
+
       await savePaymentLogDB({
             orderid,
-            referenceNo: reserveResult.data?.referenceNo || returnData.referenceNo,
+            referenceNo: reserveResult.data?.referenceNo || referenceNo,
             transactionNo: tranID,
             status,
             amount,
@@ -617,53 +632,51 @@ async function handleReturn(request) {
             remarks: reserveResult.success ? 'Payment Success. Booking Reserved.' : `Payment Success but ReserveBooking Failed: ${reserveResult.error}`,
             request
       });
-      
+
+      if (!reserveResult.success) {
+        logPayment(orderid, 'WARN', 'Redirecting to booking_failed page because ReserveBooking failed');
+        return NextResponse.redirect(
+          new URL(`/payment/failed?orderid=${encodeURIComponent(orderid)}&error=booking_failed&tranID=${encodeURIComponent(tranID || '')}`, request.url)
+        );
+      }
+
+      // Redirect to success page with all payment details
+      logPayment(orderid, 'INFO', 'Redirecting to success page');
       return NextResponse.redirect(
         new URL(`/payment/success?orderid=${orderid}&tranID=${tranID}&status=${status}&amount=${amount}&currency=${currency}&channel=${channel || ''}&cardType=${cardType}`, request.url)
       );
     } else {
-      // Payment failed
+      // Payment failed — do NOT call CancelBooking here so user can retry within 15-min lock window.
+      // Expired unpaid bookings are safely cleaned up by release-locked-seats cron.
       console.log(`[Payment Return] Payment failed - Order: ${orderid}, Status: ${status}, Error: ${error_desc || 'Unknown'}`);
 
-      // Call CancelBooking API immediately
-      const cancelResult = await callCancelBooking(orderid, returnData);
-      
-      if (cancelResult.success) {
-        logPayment(orderid, 'INFO', 'CancelBooking completed successfully');
-      } else {
-        logPayment(orderid, 'WARN', 'CancelBooking failed but continuing to failed page', {
-          error: cancelResult.error
-        });
-      }
-
-      // Update order by referenceNo — only if not already paid
       try {
-          const referenceNo =
-            returnData.referenceNo || orderid.split('_')[0];
-          const order = await prisma.order.findUnique({ where: { referenceNo } });
-          if (order && order.paymentStatus !== 'PAID') {
+          const referenceNo = extractReferenceNo(orderid, returnData);
+          const order = referenceNo ? await prisma.order.findUnique({ where: { referenceNo } }) : null;
+          if (order && order.orderId === orderid && order.paymentStatus !== 'PAID' && !order.reserve_ticket && !order.cancel_ticket) {
             await prisma.order.update({
-              where: { referenceNo },
+              where: { id: order.id },
               data: { paymentStatus: 'FAILED' },
             });
           }
-          logPayment(orderid, 'INFO', 'Database updated: FAILED', { referenceNo });
+          logPayment(orderid, 'INFO', 'Database updated: FAILED (seats kept locked for retry window)', { referenceNo });
       } catch (dbErr) {
           console.error('[Payment Return] DB Update Error:', dbErr);
           logPayment(orderid, 'WARN', 'Database update failed', { error: dbErr.message });
       }
-      
+
       // Extract card type from channel if available
       let cardType = 'card';
       if (channel) {
         cardType = channel.toLowerCase();
       }
-      
+
       // Redirect to failure page
       logPayment(orderid, 'INFO', 'Redirecting to failed page');
-      
+
       await savePaymentLogDB({
             orderid,
+            referenceNo: extractReferenceNo(orderid, returnData),
             transactionNo: tranID,
             status,
             amount,
@@ -672,10 +685,10 @@ async function handleReturn(request) {
             method: request.method,
             returnData,
             isSuccess: false,
-            remarks: `Payment Failed. Status: ${status}. Error: ${error_desc || 'Unknown'}. CancelResult: ${cancelResult.success ? 'OK' : cancelResult.error}`,
+            remarks: `Payment Failed. Status: ${status}. Error: ${error_desc || 'Unknown'}.`,
             request
       });
-      
+
       return NextResponse.redirect(
         new URL(`/payment/failed?orderid=${orderid}&status=${status}&error_code=${error_code || ''}&error_desc=${encodeURIComponent(error_desc || 'Payment failed')}&tranID=${tranID || ''}&cardType=${cardType}`, request.url)
       );

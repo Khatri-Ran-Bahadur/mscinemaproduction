@@ -6,6 +6,45 @@ import prisma from "@/lib/prisma";
 import { NextResponse } from "next/server";
 import { API_CONFIG } from "@/config/api";
 
+export function extractReferenceNo(orderid, returnData = {}) {
+  const raw = returnData?.referenceNo || returnData?.refno || "";
+  if (raw) return String(raw);
+  if (orderid && String(orderid).includes("_")) {
+    return String(orderid).split("_")[0] || null;
+  }
+  return null;
+}
+
+/**
+ * Find any confirmed PAID payment log for a booking referenceNo
+ */
+export async function findPaidPaymentLog(referenceNo) {
+  if (!referenceNo) return null;
+  try {
+    return await prisma.paymentLog.findFirst({
+      where: {
+        AND: [
+          {
+            OR: [
+              { referenceNo: referenceNo },
+              { orderId: { startsWith: `${referenceNo}_` } },
+            ],
+          },
+          {
+            OR: [
+              { isSuccess: true },
+              { status: { in: ["00", "PAID"] } },
+            ],
+          },
+        ],
+      },
+      orderBy: { createdAt: "desc" },
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
 export function writeMolpayLog(referenceNo, type, payload) {
   if (process.env.NODE_ENV !== "production" && referenceNo && !String(referenceNo).includes("unknown")) {
     console.log(`[MOLPay API Log] ${referenceNo} - ${type}`);
@@ -137,6 +176,114 @@ export function verifyReturnSignature(data) {
   }
 }
 
+async function getFreshGuestToken() {
+  try {
+    const res = await fetch(`${API_CONFIG.API_BASE_URL}/APIUser/GetToken`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(API_CONFIG.GUEST_CREDENTIALS),
+      cache: "no-store",
+    });
+    if (!res.ok) return "";
+    const data = await res.json();
+    return data?.token || data?.Token || data?.accessToken || data?.access_token || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+async function resolveBookingContext(orderid, returnData = {}) {
+  let cinemaId = returnData.cinemaId || returnData.cinema_id || "";
+  let showId = returnData.showId || returnData.show_id || "";
+  let referenceNo = returnData.referenceNo || returnData.refno || "";
+  const membershipId = returnData.membershipId || returnData.membership_id || "0";
+  let token = returnData.token || returnData.authToken || "";
+
+  const stored = returnData.storedDetails;
+  if (stored) {
+    cinemaId = cinemaId || stored.cinemaId;
+    showId = showId || stored.showId;
+    referenceNo = referenceNo || stored.referenceNo;
+    token = token || stored.token || "";
+  }
+
+  if ((!token || !cinemaId || !showId || !referenceNo) && (orderid || referenceNo)) {
+    try {
+      const existingOrder = await prisma.order.findFirst({
+        where: {
+          OR: [
+            orderid ? { orderId: orderid } : undefined,
+            referenceNo ? { referenceNo: referenceNo } : undefined,
+          ].filter(Boolean),
+        },
+        select: { token: true, cinemaId: true, showId: true, referenceNo: true },
+      });
+      if (existingOrder) {
+        token = token || existingOrder.token || "";
+        cinemaId = cinemaId || existingOrder.cinemaId || "";
+        showId = showId || existingOrder.showId || "";
+        referenceNo = referenceNo || existingOrder.referenceNo || "";
+      }
+    } catch (_) {}
+  }
+
+  return { cinemaId, showId, referenceNo, membershipId, token };
+}
+
+async function callBookingLifecycleApi(actionName, url, initialToken) {
+  let token = initialToken || "";
+  if (!token) {
+    token = await getFreshGuestToken();
+  }
+
+  const doPost = async (authToken) => {
+    const headers = { accept: "*/*", "Content-Type": "application/json" };
+    if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
+    return fetch(url, { method: "POST", headers, cache: "no-store" });
+  };
+
+  let resp = await doPost(token);
+  if (resp.status === 401) {
+    const freshToken = await getFreshGuestToken();
+    if (freshToken && freshToken !== token) {
+      resp = await doPost(freshToken);
+    }
+  }
+
+  const rawText = await resp.text().catch(() => "");
+  let parsed = null;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : null;
+  } catch (_) {
+    parsed = null;
+  }
+
+  if (!resp.ok) {
+    const detail = parsed?.remarks || parsed?.message || parsed?.error || rawText?.slice(0, 300) || "";
+    console.error(`[Cinema API] ${actionName} HTTP ${resp.status}: ${detail}`);
+    return {
+      success: false,
+      error: `${actionName} failed: ${resp.status}${detail ? ` - ${detail}` : ""}`,
+      status: resp.status,
+      skip: false,
+    };
+  }
+
+  // Cinema API sometimes returns HTTP 200 with { id: 0, remarks: "Failed" }
+  if (parsed && typeof parsed === "object" && parsed.id === 0) {
+    const detail = parsed.remarks || parsed.message || "API returned id=0";
+    console.error(`[Cinema API] ${actionName} rejected (HTTP ${resp.status}, id=0): ${detail}`);
+    return {
+      success: false,
+      error: `${actionName} rejected: ${detail}`,
+      data: parsed,
+      skip: false,
+    };
+  }
+
+  return { success: true, data: parsed ?? rawText };
+}
+
 export async function callReserveBooking(
   orderid,
   tranID,
@@ -145,38 +292,8 @@ export async function callReserveBooking(
   returnData = {},
 ) {
   try {
-    let cinemaId = returnData.cinemaId || returnData.cinema_id || "";
-    let showId = returnData.showId || returnData.show_id || "";
-    let referenceNo = returnData.referenceNo || returnData.refno || "";
-    let membershipId =
-      returnData.membershipId || returnData.membership_id || "0";
-    let token = returnData.token || returnData.authToken || "";
-
-    const stored = returnData.storedDetails;
-    if (stored) {
-      cinemaId = cinemaId || stored.cinemaId;
-      showId = showId || stored.showId;
-      referenceNo = referenceNo || stored.referenceNo;
-      membershipId = membershipId || stored.membershipId || "0";
-      token = token || stored.token || "";
-    }
-
-    if (!token && (orderid || referenceNo)) {
-      try {
-        const existingOrder = await prisma.order.findFirst({
-          where: {
-            OR: [
-              orderid ? { orderId: orderid } : undefined,
-              referenceNo ? { referenceNo: referenceNo } : undefined,
-            ].filter(Boolean),
-          },
-          select: { token: true },
-        });
-        if (existingOrder?.token) {
-          token = existingOrder.token;
-        }
-      } catch (_) {}
-    }
+    const { cinemaId, showId, referenceNo, membershipId, token } =
+      await resolveBookingContext(orderid, returnData);
 
     if (!cinemaId || !showId || !referenceNo)
       return { success: false, error: "Missing booking details", skip: false };
@@ -193,20 +310,7 @@ export async function callReserveBooking(
     queryParams.append("Remarks", remarks);
 
     const url = `${API_CONFIG.API_BASE_URL}/Booking/ReserveBooking/${cinemaId}/${showId}/${referenceNo}/${membershipId}/TransactionNo/CardType/AuthorizeId/Remarks?${queryParams.toString()}`;
-
-    const headers = { accept: "*/*", "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    const resp = await fetch(url, { method: "POST", headers });
-    if (!resp.ok)
-      return {
-        success: false,
-        error: `ReserveBooking failed: ${resp.status}`,
-        skip: false,
-      };
-
-    const data = await resp.json();
-    return { success: true, data };
+    return await callBookingLifecycleApi("ReserveBooking", url, token);
   } catch (e) {
     return { success: false, error: e.message || "Unknown error", skip: false };
   }
@@ -220,35 +324,8 @@ export async function callCancelBooking(
   returnData = {},
 ) {
   try {
-    let cinemaId = returnData.cinemaId || returnData.cinema_id || "";
-    let showId = returnData.showId || returnData.show_id || "";
-    let referenceNo = returnData.referenceNo || returnData.refno || "";
-    let token = returnData.token || returnData.authToken || "";
-
-    const stored = returnData.storedDetails;
-    if (stored) {
-      cinemaId = cinemaId || stored.cinemaId;
-      showId = showId || stored.showId;
-      referenceNo = referenceNo || stored.referenceNo;
-      token = token || stored.token || "";
-    }
-
-    if (!token && (orderid || referenceNo)) {
-      try {
-        const existingOrder = await prisma.order.findFirst({
-          where: {
-            OR: [
-              orderid ? { orderId: orderid } : undefined,
-              referenceNo ? { referenceNo: referenceNo } : undefined,
-            ].filter(Boolean),
-          },
-          select: { token: true },
-        });
-        if (existingOrder?.token) {
-          token = existingOrder.token;
-        }
-      } catch (_) {}
-    }
+    const { cinemaId, showId, referenceNo, token } =
+      await resolveBookingContext(orderid, returnData);
 
     if (!cinemaId || !showId || !referenceNo)
       return { success: false, error: "Missing booking details", skip: false };
@@ -263,20 +340,7 @@ export async function callCancelBooking(
     queryParams.append("Remarks", remarks);
 
     const url = `${API_CONFIG.API_BASE_URL}/Booking/CancelBooking/${cinemaId}/${showId}/${referenceNo}/TransactionNo/CardType/Remarks?${queryParams.toString()}`;
-
-    const headers = { accept: "*/*", "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    const resp = await fetch(url, { method: "POST", headers });
-    if (!resp.ok)
-      return {
-        success: false,
-        error: `CancelBooking failed: ${resp.status}`,
-        skip: false,
-      };
-
-    const data = await resp.json();
-    return { success: true, data };
+    return await callBookingLifecycleApi("CancelBooking", url, token);
   } catch (e) {
     return { success: false, error: e.message || "Unknown error", skip: false };
   }

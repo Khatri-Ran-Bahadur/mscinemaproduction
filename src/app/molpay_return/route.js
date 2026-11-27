@@ -1,6 +1,6 @@
 // app/api/molpay_return/route.ts
 import { NextResponse } from 'next/server';
-import { writeMolpayLog, savePaymentLogDB, verifyReturnSignature, callReserveBooking, callCancelBooking, createRedirectResponse } from '@/utils/molpay';
+import { writeMolpayLog, savePaymentLogDB, verifyReturnSignature, callReserveBooking, createRedirectResponse, extractReferenceNo } from '@/utils/molpay';
 import { sendAdminBookingFailureAlert } from '@/utils/email';
 import { withLock } from '@/utils/mutex';
 import prisma from '@/lib/prisma';
@@ -34,7 +34,7 @@ async function handleReturn(request) {
     }
     await savePaymentLogDB({
       orderid,
-      referenceNo: returnData.referenceNo || returnData.refno || null,
+      referenceNo: extractReferenceNo(orderid, returnData),
       transactionNo: returnData.tranID || null,
       status: finalStatus,
       amount: returnData.amount || null,
@@ -89,9 +89,12 @@ async function handleReturn(request) {
       referenceNo: order.referenceNo || ''
     };
 
-    // ReserveBooking or CancelBooking
+    // ReserveBooking (never CancelBooking on gateway failure so user can retry within lock window)
+    let reserveSuccess = !!order.reserve_ticket;
+
     if (finalStatus === '00' || finalStatus === 'PAID') {
-      let updateData = { paymentStatus: 'PAID', status: 'CONFIRMED', transactionNo: returnData.tranID };
+      let updateData = { paymentStatus: 'PAID', transactionNo: returnData.tranID };
+      if (returnData.channel) updateData.paymentMethod = returnData.channel;
       let updated = false;
 
       if (order.membershipId) {
@@ -99,75 +102,75 @@ async function handleReturn(request) {
       }
 
       // 1. Reserve Booking
-      await withLock(orderid, async () => {
+      await withLock(order.referenceNo || orderid, async () => {
         const currentOrder = await prisma.order.findUnique({
-          where: { orderId: orderid },
+          where: { id: order.id },
           select: { reserve_ticket: true }
         });
-        
+
         if (!currentOrder?.reserve_ticket) {
           const reserveResult = await callReserveBooking(orderid, returnData.tranID, returnData.channel, returnData.appcode, returnData);
           if (reserveResult.success) {
+            reserveSuccess = true;
             updateData.reserve_ticket = true;
             updateData.cancel_ticket = false;
             updated = true;
           } else {
+            reserveSuccess = false;
             console.error(`[MOLPay Return] ReserveBooking failed for PAID order ${order.orderId}:`, reserveResult.error);
             updated = true;
-            
+
             // Fire and forget email to admin
-            sendAdminBookingFailureAlert(order, reserveResult.error).catch(err => 
+            sendAdminBookingFailureAlert(order, reserveResult.error).catch(err =>
               console.error("[MOLPay Return] Failed to send admin alert email:", err)
             );
           }
+        } else {
+          reserveSuccess = true;
         }
       });
 
+      updateData.status = reserveSuccess ? 'CONFIRMED' : 'PENDING';
 
       // Commit updates if any flags changed or if we need to confirm payment status
-      if (updated || order.paymentStatus !== 'PAID') {
+      if (updated || order.paymentStatus !== 'PAID' || order.status !== updateData.status) {
         await prisma.order.update({
-          where: { orderId: orderid },
+          where: { id: order.id },
           data: updateData
         });
       }
 
     } else if (finalStatus === '22') {
-      if (order.paymentStatus !== 'PAID') {
+      if (order.paymentStatus !== 'PAID' && !order.reserve_ticket && order.orderId === orderid) {
         await prisma.order.update({
-          where: { orderId: orderid },
+          where: { id: order.id },
           data: { paymentStatus: 'PENDING', status: 'PENDING', transactionNo: returnData.tranID }
         });
       }
     } else {
-      // Payment Failed Case
-      if (!order.cancel_ticket && order.paymentStatus !== 'PAID') {
-        let cancelData = await callCancelBooking(orderid, returnData.tranID, returnData.channel, returnData.error_desc || 'Payment failed', returnData);
-        let iscancel = false;
-        if (cancelData.success) {
-          iscancel = true;
-        }
-
+      // Do NOT call CancelBooking here so user can retry another payment method within the 15-min lock window.
+      // Expired unpaid bookings are safely cleaned up by release-locked-seats cron.
+      if (
+        order.orderId === orderid &&
+        order.paymentStatus !== 'PAID' &&
+        !order.reserve_ticket &&
+        !order.cancel_ticket
+      ) {
         await prisma.order.update({
-          where: { orderId: orderid },
+          where: { id: order.id },
           data: {
             paymentStatus: 'FAILED',
-            status: 'CANCELLED',
-            transactionNo: returnData.tranID,
-            cancel_ticket: iscancel
+            transactionNo: returnData.tranID || order.transactionNo
           }
-        });
-      } else if (order.paymentStatus !== 'FAILED' && order.paymentStatus !== 'PAID') {
-        // Just ensure status is updated even if cancel was done by callback
-        await prisma.order.update({
-          where: { orderId: orderid },
-          data: { paymentStatus: 'FAILED', status: 'CANCELLED' }
         });
       }
     }
 
-    if (returnData.status === '00') {
-      return createRedirectResponse(`${baseUrl}payment/success?orderid=${encodeURIComponent(orderid)}`);
+    if (finalStatus === '00' || finalStatus === 'PAID') {
+      if (reserveSuccess) {
+        return createRedirectResponse(`${baseUrl}payment/success?orderid=${encodeURIComponent(orderid)}`);
+      }
+      return createRedirectResponse(`${baseUrl}payment/failed?orderid=${encodeURIComponent(orderid)}&error=booking_failed`);
     } else if (returnData.status === '22') {
       return createRedirectResponse(`${baseUrl}payment/pending?orderid=${encodeURIComponent(orderid)}`);
     } else {

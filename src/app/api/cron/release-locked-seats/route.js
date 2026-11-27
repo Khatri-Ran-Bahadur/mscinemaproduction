@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { API_CONFIG } from '@/config/api';
 import { prisma } from '@/lib/prisma';
-import { queryPaymentStatus, callReserveBooking, callCancelBooking } from '@/utils/molpay';
+import { queryPaymentStatus, callReserveBooking, callCancelBooking, findPaidPaymentLog } from '@/utils/molpay';
 import fs from 'fs';
 import path from 'path';
 
@@ -207,9 +207,24 @@ export async function GET(request) {
                         let gatewayIsPending = false;
                         let gatewayIsFailed = false;
 
-                        // To be 100% safe, if there is a record in our DB, we always check Fiuu 
-                        // before deciding whether to Reserve (Paid) or Release (Failed/Pending).
-                        if (orderRecord && orderRecord.orderId) {
+                        // To be 100% safe, if there is a record in our DB, we always check local PAID flags,
+                        // PaymentLog, and Fiuu before deciding whether to Reserve (Paid) or Release (Failed/Pending).
+                        const paidLog = await findPaidPaymentLog(b.referenceNo);
+                        if (orderRecord?.paymentStatus === 'PAID' || orderRecord?.reserve_ticket || paidLog) {
+                            console.log(`[Cron Safe] Booking ${b.referenceNo} is already PAID (DB/PaymentLog). Skipping release.`);
+                            gatewayIsPaid = true;
+                            fiuuStatusString = '00_LOCAL';
+                            if (orderRecord && orderRecord.paymentStatus !== 'PAID') {
+                                orderRecord = await prisma.order.update({
+                                    where: { id: orderRecord.id },
+                                    data: {
+                                        paymentStatus: 'PAID',
+                                        transactionNo: paidLog?.transactionNo || orderRecord.transactionNo,
+                                        paymentMethod: paidLog?.channel || orderRecord.paymentMethod || 'Fiuu',
+                                    },
+                                });
+                            }
+                        } else if (orderRecord && orderRecord.orderId) {
                             const fiuuStatus = await queryPaymentStatus(orderRecord.orderId, orderRecord.totalAmount.toString());
                             fiuuStatusString = fiuuStatus?.status || 'UNKNOWN';
                             
@@ -221,7 +236,7 @@ export async function GET(request) {
                                     where: { id: orderRecord.id },
                                     data: { 
                                         paymentStatus: 'PAID',
-                                        status: 'CONFIRMED',
+                                        status: orderRecord.reserve_ticket ? 'CONFIRMED' : 'PENDING',
                                         transactionNo: fiuuStatus.tranID || orderRecord.transactionNo,
                                         paymentMethod: fiuuStatus.raw?.Channel || orderRecord.paymentMethod || 'Fiuu'
                                     }
@@ -246,12 +261,13 @@ export async function GET(request) {
                                 } else {
                                     console.log(`[Cron Safe] Order ${orderRecord.orderId} is NOT PAID at Gateway (Status: ${fiuuStatus.status}) and is ${orderAgeMinutes.toFixed(1)} mins old. Marking as FAILED.`);
                                     gatewayIsFailed = true;
-                                    // Ensure DB reflects the failure
+                                    // Ensure DB reflects the failure & cancellation
                                     orderRecord = await prisma.order.update({
                                         where: { id: orderRecord.id },
                                         data: { 
                                             paymentStatus: 'FAILED',
                                             status: 'CANCELLED',
+                                            cancel_ticket: true,
                                             transactionNo: fiuuStatus.tranID || orderRecord.transactionNo
                                         }
                                     });
@@ -266,6 +282,12 @@ export async function GET(request) {
                             skippedReason = 'PAYMENT_PENDING';
                             body = { message: 'Payment pending at gateway — seats kept locked' };
                         } else if (gatewayIsPaid && orderRecord) {
+                            if (orderRecord.reserve_ticket) {
+                                actionTaken = 'SKIP_ALREADY_RESERVED';
+                                ok = true;
+                                skippedReason = 'ALREADY_RESERVED';
+                                body = { message: 'Order already reserved — seats kept' };
+                            } else {
                             actionTaken = 'RESERVE_BOOKING';
                             // Only RESERVE if explicitly confirmed as paid at Gateway
                             console.log(`[Cron Safe] Triggering Reservation for confirmed order ${orderRecord.orderId}`);
@@ -285,7 +307,8 @@ export async function GET(request) {
                             
                             ok = reserveResult.success;
                             body = reserveResult.data || { error: reserveResult.error };
-                            skippedReason = 'SUCCESSFULLY_RESERVED';
+                            skippedReason = ok ? 'SUCCESSFULLY_RESERVED' : 'RESERVE_FAILED';
+                            }
                         } else {
                             if (gatewayIsFailed && orderRecord) {
                                 console.log(`[Cron Safe] Cleaning up resources for failed order ${orderRecord.orderId}`);

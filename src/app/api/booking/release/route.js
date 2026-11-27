@@ -1,7 +1,7 @@
 
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { queryPaymentStatus, callReserveBooking } from '@/utils/molpay';
+import { queryPaymentStatus, callReserveBooking, findPaidPaymentLog } from '@/utils/molpay';
 import { API_CONFIG } from '@/config/api';
 
 export async function POST(request) {
@@ -18,27 +18,38 @@ export async function POST(request) {
     let shouldRelease = true;
     let orderRecord = null;
 
-    // If force is true, we skip all checks and just release
-    if (!force) {
-      // 1. Check if order exists in DB
-      if (orderId) {
-        orderRecord = await prisma.order.findUnique({
-          where: { orderId: orderId }
-        });
-      }
-      
-      if (!orderRecord) {
-        orderRecord = await prisma.order.findUnique({
-          where: { referenceNo: referenceNo },
-        });
-      }
+    // Always look up existing order & paid logs so we NEVER release a PAID booking even when force=true
+    if (orderId) {
+      orderRecord = await prisma.order.findUnique({
+        where: { orderId: orderId }
+      });
+    }
+    if (!orderRecord) {
+      orderRecord = await prisma.order.findUnique({
+        where: { referenceNo: referenceNo },
+      });
+    }
 
+    const paidLog = await findPaidPaymentLog(referenceNo);
+    if (orderRecord?.paymentStatus === 'PAID' || orderRecord?.reserve_ticket || paidLog) {
+      console.log(`[Safe Release] Order for ${referenceNo} is already PAID/reserved. Blocking release.`);
+      shouldRelease = false;
+      if (orderRecord && orderRecord.paymentStatus !== 'PAID') {
+        orderRecord = await prisma.order.update({
+          where: { id: orderRecord.id },
+          data: {
+            paymentStatus: 'PAID',
+            transactionNo: paidLog?.transactionNo || orderRecord.transactionNo,
+            paymentMethod: paidLog?.channel || orderRecord.paymentMethod || 'Fiuu',
+          },
+        });
+      }
+    }
+
+    // If force is true (and not PAID), we skip gateway pending checks and release
+    if (!force && shouldRelease) {
       // 2. Check payment status
-      if (orderRecord) {
-        if (orderRecord.paymentStatus === 'PAID') {
-          console.log(`[Safe Release] Order ${orderRecord.orderId} is PAID in DB. Reserving.`);
-          shouldRelease = false;
-        } else if (orderRecord.orderId) {
+      if (orderRecord && orderRecord.orderId) {
           // Verify with Fiuu Query API
           const fiuuStatus = await queryPaymentStatus(orderRecord.orderId, orderRecord.totalAmount.toString());
           
@@ -52,7 +63,7 @@ export async function POST(request) {
               data: { 
                 paymentStatus: 'PAID', 
                 transactionNo: fiuuStatus.tranID,
-                paymentMethod: fiuuStatus.raw.channel || 'Fiuu'
+                paymentMethod: fiuuStatus.raw?.Channel || fiuuStatus.raw?.channel || 'Fiuu'
               }
             });
           } else if (fiuuStatus.status === '22') {
@@ -65,12 +76,14 @@ export async function POST(request) {
                 action: 'PENDING_SKIPPED' 
             });
           }
-        }
       }
     }
 
     // 3. Action Logic
     if (!shouldRelease && orderRecord) {
+      if (orderRecord.reserve_ticket) {
+        return NextResponse.json({ success: true, message: 'Booking already reserved.', action: 'RESERVED' });
+      }
       // Attempt Reservation instead of Release
       const reserveResult = await callReserveBooking(
         orderRecord.orderId,

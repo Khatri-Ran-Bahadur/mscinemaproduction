@@ -1,6 +1,6 @@
 // app/api/molpay_callback/route.js
 import { NextResponse } from 'next/server';
-import { writeMolpayLog, savePaymentLogDB, verifyReturnSignature, acknowledgeResponse } from '@/utils/molpay';
+import { writeMolpayLog, savePaymentLogDB, verifyReturnSignature, acknowledgeResponse, extractReferenceNo } from '@/utils/molpay';
 import prisma from '@/lib/prisma';
 
 export async function POST(request) {
@@ -67,7 +67,7 @@ async function handleCallback(request) {
     // Save payment log
     await savePaymentLogDB({
       orderid,
-      referenceNo: returnData.referenceNo || returnData.refno || null,
+      referenceNo: extractReferenceNo(orderid, returnData),
       transactionNo: returnData.tranID || null,
       status: finalStatus,
       amount: returnData.amount || null,
@@ -84,18 +84,23 @@ async function handleCallback(request) {
     let order = await prisma.order.findUnique({
       where: { orderId: orderid }
     });
-    
-    if (!order && returnData.referenceNo) {
+
+    const targetRef = extractReferenceNo(orderid, returnData);
+    if (!order && targetRef) {
       order = await prisma.order.findFirst({
-        where: { referenceNo: returnData.referenceNo },
+        where: { referenceNo: targetRef },
         orderBy: { createdAt: 'desc' }
       });
 
       if (order) {
-        order = await prisma.order.update({
-          where: { id: order.id },
-          data: { orderId: orderid }
-        });
+        if (order.paymentStatus !== 'PAID' && !order.reserve_ticket && finalStatus === 'PAID') {
+          order = await prisma.order.update({
+            where: { id: order.id },
+            data: { orderId: orderid }
+          });
+        } else {
+          order = null;
+        }
       }
     }
 
@@ -103,18 +108,26 @@ async function handleCallback(request) {
         if (finalStatus === 'PAID') {
           await prisma.order.update({
             where: { id: order.id },
-            data: { paymentStatus: 'PAID', status: 'CONFIRMED', transactionNo: returnData.tranID }
+            data: {
+              paymentStatus: 'PAID',
+              status: order.reserve_ticket ? 'CONFIRMED' : 'PENDING',
+              transactionNo: returnData.tranID || order.transactionNo
+            }
           });
-        } else if(finalStatus === '22'){
-          await prisma.order.update({
-            where: { id: order.id },
-            data: { paymentStatus: 'PENDING', status: 'PENDING', transactionNo: returnData.tranID }
-          });
+        } else if (finalStatus === '22') {
+          if (order.paymentStatus !== 'PAID' && !order.reserve_ticket && order.orderId === orderid) {
+            await prisma.order.update({
+              where: { id: order.id },
+              data: { paymentStatus: 'PENDING', status: 'PENDING', transactionNo: returnData.tranID || order.transactionNo }
+            });
+          }
         } else {
-          await prisma.order.update({
-            where: { id: order.id },
-            data: { paymentStatus: 'FAILED', status: 'CANCELLED', transactionNo: returnData.tranID }
-          });
+          if (order.orderId === orderid && order.paymentStatus !== 'PAID' && !order.reserve_ticket && !order.cancel_ticket) {
+            await prisma.order.update({
+              where: { id: order.id },
+              data: { paymentStatus: 'FAILED', transactionNo: returnData.tranID || order.transactionNo }
+            });
+          }
         }
     } else {
         console.warn(`[Notify] Order not found for OrderID: ${orderid}`);

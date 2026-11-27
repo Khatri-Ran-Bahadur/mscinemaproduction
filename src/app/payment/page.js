@@ -445,6 +445,20 @@ export default function PaymentPage() {
           window.location.href = `/payment/success?orderid=${encodeURIComponent(data.orderId || '')}`;
           return null;
         }
+        if (data.booking_cancelled) {
+          paymentInProgressRef.current = false;
+          setIsProcessing(false);
+          const { cinemaId, showId, movieId } = bookingData || {};
+          clearBookingSession();
+          if (cinemaId && showId) {
+            const encMovie = encryptId(movieId || '');
+            const encCinema = encryptId(cinemaId);
+            const encShow = encryptId(showId);
+            window.location.href = `/seat-selection?cinemaId=${encCinema}&showId=${encShow}&movieId=${encMovie}`;
+            return null;
+          }
+          throw new Error(data.error_desc || 'Your seat reservation has expired. Please select your seats again.');
+        }
         if (data.payment_pending) {
           paymentInProgressRef.current = false;
           localStorage.removeItem(PAYMENT_IN_PROGRESS_KEY);
